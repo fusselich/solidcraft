@@ -1,7 +1,10 @@
 // Home and Fit frame what is visible now: bodies where they are placed (occurrence moves,
 // joints, motion), sketches only while they are drawn, nothing hidden or consumed.
-use serde_json::{Value, json};
-use solidcraft_geom::{Aabb3, Vec3};
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_geom::Aabb3;
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 
 use crate::Session;
 
@@ -14,8 +17,8 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 /// What the viewport draws: visible bodies' meshes and the sketches it shows, from the scene.
 fn drawn(s: &Session) -> Aabb3 {
-    let cam = solidcraft_render::Camera { distance: 1e5, ..Default::default() };
-    let scene = crate::view::scene(s, &cam);
+    let cam = solidcraft_viewport::Camera { distance: 1e5, ..Default::default() };
+    let scene = crate::view::scene(s, &cam).unwrap();
     let mut b = Aabb3::EMPTY;
     for m in &scene.meshes {
         b = b.union(&m.mesh.bounds());
@@ -51,11 +54,43 @@ fn block(s: &mut Session) {
 fn moved_body_leaves_its_used_sketch_out() {
     let mut s = Session::default();
     block(&mut s);
-    near(crate::view::bounds(&s), [0., 0., 0.], [10., 10., 5.]);
-    let body = s.world_state().bodies[0].name.clone();
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
+    let body = s.world_state().unwrap().bodies[0].name.clone();
     run(&mut s, "solid.move", json!({"bodies": [body], "translate": [500, 0, 0]}));
-    near(crate::view::bounds(&s), [500., 0., 0.], [510., 10., 5.]);
-    same(crate::view::bounds(&s), drawn(&s));
+    near(crate::view::bounds(&s).unwrap(), [500., 0., 0.], [510., 10., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
+}
+
+#[test]
+fn overhang_plate_follows_body_moves_and_visibility() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 20], "body_name": "Upper", "operation": "new"}));
+    run(&mut s, "inspect.overhang", json!({}));
+    let plate = |s: &Session| {
+        let Some(solidcraft_viewport::AnalysisMode::Overhang { plate_level, .. }) = s.analysis_mode() else { panic!("Overhang Analysis is off") };
+        plate_level.unwrap()
+    };
+    assert!((plate(&s) - 0.0).abs() < 1e-6);
+    run(&mut s, "solid.move", json!({"bodies": ["Base"], "translate": [0, 0, 6]}));
+    assert!((plate(&s) - 6.0).abs() < 1e-6);
+    run(&mut s, "browser.visibility", json!({"items": ["Base"], "visible": false}));
+    assert!((plate(&s) - 20.0).abs() < 1e-6);
+    run(&mut s, "inspect.overhang", json!({"direction": [0, 0, -1]}));
+    assert!((plate(&s) + 25.0).abs() < 1e-6);
+}
+
+#[test]
+fn overhang_plate_uses_the_curved_body_in_the_chosen_build_frame() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [3, 0, 4]}));
+    run(&mut s, "inspect.overhang", json!({"direction": [3, 0, 4]}));
+    let view = crate::view::scene(&s, &solidcraft_viewport::Camera::default()).unwrap();
+    let solidcraft_viewport::AnalysisMode::Overhang { plate_level: Some(level), .. } = view.analysis.unwrap().mode else {
+        panic!("No build plate for the sphere")
+    };
+    // The build direction points at the sphere's centre, five millimetres from the origin.
+    assert!(level.abs() < 1e-6, "the build plate touches the sphere at the origin, got {level}");
 }
 
 #[test]
@@ -68,14 +103,14 @@ fn moved_component_frames_where_it_is_now() {
     block(&mut s);
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [800, 0, 0]}));
-    near(crate::view::bounds(&s), [0., 0., 0.], [810., 10., 5.]);
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [810., 10., 5.]);
     run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [-780, 0, 0]}));
-    near(crate::view::bounds(&s), [0., 0., 0.], [30., 10., 5.]);
-    same(crate::view::bounds(&s), drawn(&s));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [30., 10., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
     // Pending (not captured) moves too.
     run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 300, 0], "capture": false}));
-    near(crate::view::bounds(&s), [0., 0., 0.], [30., 310., 5.]);
-    same(crate::view::bounds(&s), drawn(&s));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [30., 310., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
 }
 
 #[test]
@@ -83,11 +118,11 @@ fn body_consumed_by_a_join_or_cut_is_not_framed() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new"}));
-    let names: Vec<String> = s.world_state().bodies.iter().map(|b| b.name.clone()).collect();
+    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
     run(&mut s, "solid.move", json!({"bodies": [names[1].clone()], "translate": [-195, 0, 0]}));
     run(&mut s, "solid.combine", json!({"target": names[0].clone(), "tools": [names[1].clone()], "operation": "cut"}));
-    near(crate::view::bounds(&s), [0., 0., 0.], [5., 10., 10.]);
-    same(crate::view::bounds(&s), drawn(&s));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [5., 10., 10.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
 }
 
 #[test]
@@ -107,11 +142,11 @@ fn hidden_component_is_not_framed() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [400, 0, 0]}));
-    near(crate::view::bounds(&s), [0., 0., 0.], [440., 40., 5.]);
-    same(crate::view::bounds(&s), drawn(&s));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [440., 40., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
     run(&mut s, "browser.visibility", json!({"visible": false, "paths": [[b]]}));
-    near(crate::view::bounds(&s), [0., 0., 0.], [10., 10., 5.]);
-    same(crate::view::bounds(&s), drawn(&s));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
 }
 
 /// Two leaves joined by a hinge (as in the joint tests).
@@ -147,16 +182,16 @@ fn block_leaf(s: &mut Session) {
 fn joint_and_drive_frame_the_joined_place() {
     let mut s = Session::default();
     hinge(&mut s);
-    let b = crate::view::bounds(&s);
+    let b = crate::view::bounds(&s).unwrap();
     assert!(b.max.x < 50.0, "the joint brought B onto A: {b:?}");
     same(b, drawn(&s));
     run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
-    let b = crate::view::bounds(&s);
+    let b = crate::view::bounds(&s).unwrap();
     assert!(b.max.x < 50.0 && b.max.z > 30.0, "{b:?}");
     same(b, drawn(&s));
     run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 180]]}]}));
     run(&mut s, "motion.play", json!({"study": "Swing", "step": 10}));
-    let b = crate::view::bounds(&s);
+    let b = crate::view::bounds(&s).unwrap();
     assert!(b.max.x < 50.0 && b.max.y > 60.0, "{b:?}");
     same(b, drawn(&s));
 }

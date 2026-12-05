@@ -2,8 +2,10 @@
 //! after it is then part of the model again, but it must not be shown while the sketch is edited
 //! (#1167): the history is rolled back, the view of it is not. A body the sketch is built on stays.
 
-use serde_json::{Value, json};
-use solidcraft_geom::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::LinkSource;
 
 use crate::Session;
@@ -110,7 +112,7 @@ fn a_body_the_sketch_sits_on_stays_shown() {
     let mut s = Session::default();
     block(&mut s, "Gone", 0.0);
     let top = {
-        let world = s.world_state();
+        let world = s.world_state().unwrap();
         let face = world
             .body("Gone")
             .and_then(|body| body.body.faces(0.01).ok())
@@ -143,7 +145,7 @@ fn every_placement_of_a_component_body_is_left_out() {
     run(&mut s, "occurrence.copy", json!({"component": component, "translate": [50, 0, 0]}));
     run(&mut s, "timeline.roll_to", json!({"feature": "Edited"}));
     run(&mut s, "sketch.edit", json!({"sketch": "Edited"}));
-    let world = s.world_state();
+    let world = s.world_state().unwrap();
     assert_eq!(world.bodies.len(), 2, "one body, placed twice");
     for body in &world.bodies {
         assert!(!s.body_visible(&body.name), "{} is deleted later", body.name);

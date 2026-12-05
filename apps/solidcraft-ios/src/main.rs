@@ -12,11 +12,12 @@ mod ai;
 mod ai_data;
 #[cfg(target_os = "ios")]
 mod keyboard;
-mod numpad;
 #[cfg(target_os = "ios")]
 mod pencil;
 #[cfg(target_os = "ios")]
 mod picker;
+#[cfg(any(target_os = "ios", test))]
+mod pointers;
 
 use solidcraft_engine::Session;
 use solidcraft_ui_egui::SolveApp;
@@ -31,10 +32,14 @@ struct App {
     ai: ai::State,
     /// The view is moved left to clear the AI window while it is open.
     ai_shifted: bool,
-    ai_view: Option<(solidcraft_engine::render::Camera, solidcraft_engine::render::Camera)>,
+    ai_view: Option<(solidcraft_viewport::Camera, solidcraft_viewport::Camera)>,
     frames: u32,
     synced_at: f64,
-    numpad: numpad::Numpad,
+    /// The window's touches, Pencil or finger, for the app's raw pointer stream.
+    #[cfg(target_os = "ios")]
+    pointers: pointers::Pointers,
+    #[cfg(target_os = "ios")]
+    ctx: egui::Context,
 }
 
 impl eframe::App for App {
@@ -95,13 +100,24 @@ impl eframe::App for App {
                     });
                 }
             }
+            // A squeeze opens the context menu at the Pencil's tip: a secondary click there.
             if let Some(at) = pencil::take_squeeze() {
-                self.solve.pencil.open_menu(at);
+                raw.events.push(egui::Event::PointerMoved(at));
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE });
+                }
             }
+            // Pencil mode: the Pencil draws and selects, fingers move the view, a palm is ignored.
+            self.solve.raw_input_hook_with_input(_ctx, raw, self.pointers.take());
         }
+        #[cfg(not(target_os = "ios"))]
         self.solve.raw_input_hook(raw);
-        // Taps on the number pad become the text and keys they stand for.
-        self.numpad.take_presses(raw);
+    }
+    /// Every touch goes to the raw pointer stream first, with its source (Pencil or finger).
+    #[cfg(target_os = "ios")]
+    fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+        self.pointers.note(event, self.ctx.pixels_per_point());
+        None
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Inside the status bar, the home indicator and any rounded corners.
@@ -119,14 +135,6 @@ impl eframe::App for App {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(safe));
         inner.set_clip_rect(safe);
         self.solve.ui(&mut inner);
-        // Number fields get the app's number pad (an iPad has no number keyboard); ABC on it
-        // gives the field the system keyboard, in its numbers layout.
-        let (_pad, _numeric) = self.numpad.show(ui.ctx(), safe, solidcraft_ui_egui::numeric_focus(ui.ctx()));
-        #[cfg(target_os = "ios")]
-        {
-            keyboard::set_numpad(_pad);
-            keyboard::set_numeric(_numeric);
-        }
         self.files.show(ui.ctx());
         #[cfg(target_os = "ios")]
         // The AI window rides above a docked keyboard.
@@ -228,13 +236,20 @@ fn run() -> eframe::Result {
             solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
             let files = files::Files::default();
             let mut app = SolveApp::new(Session::default(), files.services());
-            // Apple Pencil draws, fingers navigate (from the pencil's first touch on).
-            app.pencil.enabled = true;
+            // Apple Pencil draws, fingers navigate (Pencil mode), unless the saved settings say otherwise.
+            app.preferences.pencil_mode = true;
             if let Some(prefs) = cc.storage.and_then(|s| solidcraft_ui_egui::prefs::stored(|k| s.get_string(k))) {
                 app.load_prefs(&prefs);
             }
             if let Some(rs) = &cc.wgpu_render_state {
-                app.set_wgpu(rs, DEPTH_BITS, 0, rs.msaa_samples);
+                // The scene is drawn offscreen with up to 4x MSAA where the GPU can (iPads can).
+                let depth = eframe::egui_wgpu::depth_format_from_bits(DEPTH_BITS, 0);
+                let samples = solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth)
+                    .into_iter()
+                    .filter(|n| *n <= 4)
+                    .max()
+                    .unwrap_or(1);
+                app.set_wgpu_split(rs, DEPTH_BITS, 0, samples);
                 solidcraft_ui_egui::gpu::install_picture_renderer(rs);
             }
             // The app opens on an empty design (no sample part).
@@ -248,7 +263,10 @@ fn run() -> eframe::Result {
                 ai_view: None,
                 frames: 0,
                 synced_at: 0.0,
-                numpad: numpad::Numpad::default(),
+                #[cfg(target_os = "ios")]
+                pointers: pointers::Pointers::default(),
+                #[cfg(target_os = "ios")]
+                ctx: cc.egui_ctx.clone(),
             }))
         }),
     )

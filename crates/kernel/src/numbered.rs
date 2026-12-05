@@ -1,12 +1,14 @@
 //! Profile loops whose segments carry the profile segments they come from, through every way the
-//! builders reshape a loop before building (turning it round, re-seaming a circle, re-splitting
-//! it to match another section). [`FaceOrigin::Profile`](crate::history::FaceOrigin::Profile)
+//! builders reshape a loop before building (turning it round, re-seaming a circle, matching it to
+//! another section, or re-splitting it to match another section when the matching would make
+//! too many segments). [`FaceOrigin::Profile`](crate::history::FaceOrigin::Profile)
 //! numbers are defined here: the segments of the caller's regions in order, each region its outer
 //! loop and then its holes ([`profile_loops`]).
 
+use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
-use solidcraft_geom::{Loop2, Region2, Seg2};
+use solidcore_record::{Loop2, Region2, Seg2};
 
 /// The loops of `regions` in profile order: each region's outer loop, then its holes.
 pub(crate) fn profile_loops(regions: &[Region2]) -> impl Iterator<Item = &Loop2> {
@@ -16,14 +18,14 @@ pub(crate) fn profile_loops(regions: &[Region2]) -> impl Iterator<Item = &Loop2>
 /// A loop with, for each of its segments, the profile segments it runs over (one, until the loop
 /// is re-split; a segment split in two leaves both pieces over it).
 #[derive(Clone, Debug)]
-pub(crate) struct NumberedLoop {
+pub struct NumberedLoop {
     pub lp: Loop2,
     pub from: Vec<Vec<usize>>,
 }
 
 /// A region of numbered loops (outer, then holes).
 #[derive(Clone, Debug)]
-pub(crate) struct NumberedRegion {
+pub struct NumberedRegion {
     pub outer: NumberedLoop,
     pub holes: Vec<NumberedLoop>,
 }
@@ -42,14 +44,14 @@ pub(crate) fn number_loops<'a>(loops: impl IntoIterator<Item = &'a Loop2>) -> Ve
 }
 
 /// `regions` numbered in profile order ([`profile_loops`]), as given (not yet oriented).
-pub(crate) fn number_regions(regions: &[Region2]) -> Vec<NumberedRegion> {
+pub fn number_regions(regions: &[Region2]) -> Vec<NumberedRegion> {
     let mut loops = number_loops(profile_loops(regions)).into_iter();
     regions.iter().filter_map(|r| Some(NumberedRegion { outer: loops.next()?, holes: loops.by_ref().take(r.holes.len()).collect() })).collect()
 }
 
 impl NumberedLoop {
     /// The profile segments under segment `i`.
-    pub(crate) fn numbers(&self, i: usize) -> &[usize] {
+    pub fn numbers(&self, i: usize) -> &[usize] {
         self.from.get(i).map(Vec::as_slice).unwrap_or(&[])
     }
 
@@ -122,10 +124,20 @@ impl NumberedLoop {
         out
     }
 
+    /// The loop as matched for a loft (`solidcore_ops::sweep::match_loft_sections`): `segs`, each
+    /// over the numbers of the segments of this loop `from` names.
+    pub(crate) fn matched(&self, segs: Vec<Seg2>, from: &[Vec<usize>]) -> NumberedLoop {
+        let from = from
+            .iter()
+            .map(|ix| if let [i] = ix.as_slice() { self.numbers(*i).to_vec() } else { union(ix.iter().map(|i| self.numbers(*i))) })
+            .collect();
+        NumberedLoop { lp: Loop2 { segs }, from }
+    }
+
     /// Each run of lines that `joins` says continue one another as a single line, over what
     /// they all ran over. (Adjacent profiles merged into one region keep a vertex where each
     /// shared edge met the outline.)
-    pub(crate) fn merged_lines(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> NumberedLoop {
+    pub fn merged_lines(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> NumberedLoop {
         let n = self.lp.segs.len();
         let join = |i: usize, j: usize| match (self.lp.segs.get(i), self.lp.segs.get(j)) {
             (Some(s @ Seg2::Line { .. }), Some(t @ Seg2::Line { .. })) => joins(s, t),
@@ -151,6 +163,19 @@ impl NumberedLoop {
         out
     }
 
+    /// The same loop started at a segment `joins` does not join to the one before it, so no run of
+    /// joined segments wraps round the loop's end (as it is when every segment joins the next).
+    pub(crate) fn starting_a_run(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> NumberedLoop {
+        let segs = &self.lp.segs;
+        let n = segs.len();
+        let joined = |i: usize| matches!((segs.get((i + n - 1) % n), segs.get(i)), (Some(s), Some(t)) if joins(s, t));
+        let mut out = self.clone();
+        if let Some(k) = (0..n).find(|&i| !joined(i)) {
+            out.rotate_left(k);
+        }
+        out
+    }
+
     /// Split segment `k` in half, both halves over what it ran over.
     fn split_half(&mut self, k: usize) {
         if k >= self.lp.segs.len() || k >= self.from.len() {
@@ -167,22 +192,22 @@ impl NumberedLoop {
 
 impl NumberedRegion {
     /// The region as the builders build it: outer loop counter-clockwise, holes clockwise.
-    pub(crate) fn oriented(&self) -> NumberedRegion {
+    pub fn oriented(&self) -> NumberedRegion {
         NumberedRegion { outer: self.outer.oriented(false), holes: self.holes.iter().map(|h| h.oriented(true)).collect() }
     }
 
     /// Each loop replaced by `f` of it.
-    pub(crate) fn map_loops(&self, f: impl Fn(&NumberedLoop) -> NumberedLoop) -> NumberedRegion {
+    pub fn map_loops(&self, f: impl Fn(&NumberedLoop) -> NumberedLoop) -> NumberedRegion {
         NumberedRegion { outer: f(&self.outer), holes: self.holes.iter().map(f).collect() }
     }
 
     /// The outer loop, then the holes.
-    pub(crate) fn loops(&self) -> impl Iterator<Item = &NumberedLoop> {
+    pub fn loops(&self) -> impl Iterator<Item = &NumberedLoop> {
         std::iter::once(&self.outer).chain(&self.holes)
     }
 
     /// The region's geometry.
-    pub(crate) fn region(&self) -> Region2 {
+    pub fn region(&self) -> Region2 {
         Region2 { outer: self.outer.lp.clone(), holes: self.holes.iter().map(|h| h.lp.clone()).collect() }
     }
 }

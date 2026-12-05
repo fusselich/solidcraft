@@ -175,7 +175,7 @@ fn round_edges(app: &mut SolveApp, v: &Value) -> String {
     let Some(size) = size else { return "error: size must be a positive number of millimetres".to_string() };
     // A named body when there is one; "newest", "last", an empty or an unknown name mean the newest.
     let named = text("body");
-    let state = app.session.world_state();
+    let state = app.session.world_state().unwrap_or_default();
     let body = state.bodies.iter().find(|x| !named.is_empty() && x.name.to_lowercase() == named).or_else(|| state.bodies.iter().rev().find(|x| app.session.body_visible(&x.name))).or(state.bodies.last()).map(|x| x.name.clone());
     let Some(body) = body else { return "error: no such body (use inspect_design for the names)".to_string() };
     let listed = match app.run("model.edges", json!({ "body": body })) {
@@ -278,7 +278,7 @@ fn loop_guard(request: &str) -> Option<String> {
 
 /// Moves the camera: pan, zoom, rotate or a standard view. The model does not change.
 fn change_view(app: &mut SolveApp, v: &Value) -> String {
-    use solidcraft_engine::render::StandardView;
+    use solidcraft_viewport::StandardView;
     let action = v.get("action").and_then(Value::as_str).unwrap_or("").trim().to_lowercase().replace([' ', '-'], "_");
     // A negative amount goes the other way.
     let signed = v.get("amount").and_then(Value::as_f64).filter(|a| a.is_finite() && *a != 0.0);
@@ -321,7 +321,11 @@ fn change_view(app: &mut SolveApp, v: &Value) -> String {
 /// What the user has selected, with a point on each face or edge to pass to commands (`faces: [[x,y,z]]`).
 fn describe_selection(app: &SolveApp) -> String {
     use solidcraft_engine::Sel;
-    let p = |v: &solidcraft_engine::geom::Vec3| format!("[{:.2}, {:.2}, {:.2}]", v.x, v.y, v.z);
+    macro_rules! p {
+        ($v:expr) => {
+            format!("[{:.2}, {:.2}, {:.2}]", $v.x, $v.y, $v.z)
+        };
+    }
     let items: Vec<String> = app
         .session
         .selection
@@ -329,8 +333,8 @@ fn describe_selection(app: &SolveApp) -> String {
         .take(20)
         .map(|s| match s {
             Sel::Body { name } => format!("body {name}"),
-            Sel::Face { body, point, .. } => format!("face of {body} at {}", p(point)),
-            Sel::Edge { body, point, .. } => format!("edge of {body} at {}", p(point)),
+            Sel::Face { body, point, .. } => format!("face of {body} at {}", p!(point)),
+            Sel::Edge { body, point, .. } => format!("edge of {body} at {}", p!(point)),
             Sel::Feature { id } => format!("feature {id}"),
             _ => "something else".to_string(),
         })
@@ -405,7 +409,7 @@ fn answer(app: &mut SolveApp, request: &str) -> String {
                 if asked.is_some_and(|r| !r.split(' ').any(|w| matches!(w, "new" | "clear" | "reset" | "start" | "restart" | "empty" | "blank" | "fresh" | "wipe"))) {
                     return "refused: the user did not ask for a new design. Do not call again.".to_string();
                 }
-                if app.session.is_dirty() || !app.session.world_state().bodies.is_empty() {
+                if app.session.is_dirty() || !app.session.world_state().unwrap_or_default().bodies.is_empty() {
                     solidcraft_ui_egui::documents::new_tab(app);
                     return "ok: a new design opened in a new tab; the previous design is still open in its own tab. If the user asked for nothing else, call no more tools and reply in one sentence.".to_string();
                 }
@@ -427,7 +431,7 @@ fn answer(app: &mut SolveApp, request: &str) -> String {
             // A number, or text holding one (a replayed recipe writes "-20").
             let n = |k: &str| v.get(k).and_then(|x| x.as_f64().or_else(|| x.as_str()?.trim().parse().ok())).filter(|x| x.is_finite()).unwrap_or(0.0);
             let named = v.get("body").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-            let state = app.session.world_state();
+            let state = app.session.world_state().unwrap_or_default();
             let body = state
                 .bodies
                 .iter()
@@ -484,7 +488,7 @@ fn answer(app: &mut SolveApp, request: &str) -> String {
             let operation = v.get("operation").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
             if ["join", "cut", "intersect"].contains(&operation.as_str()) {
                 let named = v.get("target").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
-                let state = app.session.world_state();
+                let state = app.session.world_state().unwrap_or_default();
                 let target = state
                     .bodies
                     .iter()
@@ -503,7 +507,7 @@ fn answer(app: &mut SolveApp, request: &str) -> String {
             }
         }
         Some("inspect") => {
-            let state = app.session.world_state();
+            let state = app.session.world_state().unwrap_or_default();
             // Each body's extent, so a request like "beside the plate" can be worked out.
             let extents: std::collections::HashMap<String, String> = app
                 .run("component.properties", json!({}))
@@ -700,6 +704,9 @@ fn read_reply(id: u64) -> Option<(String, String, Vec<Value>)> {
 }
 
 /// A screenshot as a PNG file.
+/// The last screenshot the window took for a Pro request (egui hands it to a callback).
+static SHOT: std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>> = std::sync::Mutex::new(None);
+
 fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.size[0] as u32, image.size[1] as u32);
@@ -1103,7 +1110,7 @@ fn undoable(call: &Value, reply: &str) -> bool {
     /// The parts of a Pro request that need the window: screenshots, and looking for the Mac's reply.
     fn pro_step(&mut self, ctx: &egui::Context) {
         let now = ai_data::now_millis();
-        let shot = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+        let shot = SHOT.lock().ok().and_then(|mut s| s.take());
         if self.pro.is_none() {
             // A reply that is waiting for a request this app no longer remembers (it was restarted) is offered again.
             if now.saturating_sub(self.pro_poll) > 4000 && self.open {
@@ -1117,7 +1124,13 @@ fn undoable(call: &Value, reply: &str) -> bool {
         match pro.stage {
             ProStage::AwaitShot | ProStage::AwaitAfter => {
                 if !pro.shot_sent && now >= pro.wait_until {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                    let repaint = ctx.clone();
+                    ctx.request_screenshot(move |image| {
+                        if let Ok(mut s) = SHOT.lock() {
+                            *s = Some(image);
+                        }
+                        repaint.request_repaint();
+                    });
                     pro.shot_sent = true;
                 }
                 if let (true, Some(image)) = (pro.shot_sent, shot) {
