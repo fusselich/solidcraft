@@ -40,6 +40,9 @@ struct App {
     pointers: pointers::Pointers,
     #[cfg(target_os = "ios")]
     ctx: egui::Context,
+    /// The safe area as UIKit last reported it (egui-winit sends it only when it changes).
+    #[cfg(target_os = "ios")]
+    insets: egui::SafeAreaInsets,
 }
 
 impl App {
@@ -73,6 +76,8 @@ impl App {
         self.solve.logic(ctx);
     }
     fn raw_input_hook_inner(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_os = "ios")]
+        self.fit_screen(raw);
         // The software keyboard's Return, as an Enter key press and release.
         #[cfg(target_os = "ios")]
         for _ in 0..keyboard::take_returns() {
@@ -114,6 +119,24 @@ impl App {
         self.solve.raw_input_hook(raw);
     }
     /// Every touch goes to the raw pointer stream first, with its source (Pencil or finger).
+    /// Tell egui the screen ends above the home indicator, or above a docked keyboard when one is
+    /// up. SolidCraft places some panels (the timeline at the bottom) by the screen, not by the
+    /// safe area, so they sat behind the home indicator and were cut off.
+    #[cfg(target_os = "ios")]
+    fn fit_screen(&mut self, raw: &mut egui::RawInput) {
+        if let Some(insets) = raw.safe_area_insets {
+            self.insets = insets;
+        }
+        let bottom = self.insets.0.bottom.max(keyboard::covered());
+        if let Some(screen) = &mut raw.screen_rect {
+            screen.max.y = (screen.max.y - bottom).max(screen.min.y + 200.0);
+        }
+        // No insets for egui at all: SolidCraft mixes the screen and the safe area in places, so
+        // both are made the same. The status bar is hidden (Info.plist): SolidCraft places some
+        // things from the screen's top (the 3D view, the timeline), and a UI moved down below the
+        // status bar drew the scene 17 pt too high and pushed the timeline off the screen.
+        raw.safe_area_insets = Some(egui::SafeAreaInsets::default());
+    }
     #[cfg(target_os = "ios")]
     fn note_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
         self.pointers.note(event, self.ctx.pixels_per_point());
@@ -123,14 +146,20 @@ impl App {
         // Inside the status bar, the home indicator and any rounded corners.
         #[allow(unused_mut)]
         let mut safe = ui.ctx().content_rect();
+        #[cfg(target_os = "ios")]
+        {
+            let m = self.insets.0;
+            safe.min.x += m.left;
+            safe.max.x -= m.right;
+            safe.min.y += m.top;
+        }
         // A docked keyboard covers the bottom: the UI sits above it, so the field being typed in
         // is never hidden (a floating or split keyboard leaves the layout alone).
+        // (The screen egui is told about already ends above both: `fit_screen`.)
         #[cfg(target_os = "ios")]
         {
             keyboard::install(ui.ctx());
             pencil::install(ui.ctx());
-            let covered = (keyboard::covered() - ui.ctx().input(|i| i.safe_area_insets().0.bottom)).max(0.0);
-            safe.max.y = (safe.max.y - covered).max(safe.min.y + 200.0);
         }
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(safe));
         inner.set_clip_rect(safe);
@@ -249,9 +278,8 @@ fn run() -> eframe::Result {
         let _ = std::fs::create_dir_all(dir);
     }
     let options = eframe::NativeOptions {
-        // The window's (egui's) pass has no depth: the scene draws offscreen with its own
-        // (`set_wgpu_split`), as on the desktop.
-        depth_buffer: 0,
+        // The scene draws straight into the window's pass (`set_wgpu`), with its depth.
+        depth_buffer: DEPTH_BITS,
         wgpu_options,
         persistence_path: library.map(|d| d.join("app.ron")),
         ..Default::default()
@@ -270,14 +298,8 @@ fn run() -> eframe::Result {
                 app.load_prefs(&prefs);
             }
             if let Some(rs) = &cc.wgpu_render_state {
-                // The scene is drawn offscreen with up to 4x MSAA where the GPU can (iPads can).
-                let depth = eframe::egui_wgpu::depth_format_from_bits(DEPTH_BITS, 0);
-                let samples = solidcraft_ui_egui::gpu::supported_msaa_samples(&rs.adapter, &rs.device, rs.target_format, depth)
-                    .into_iter()
-                    .filter(|n| *n <= 4)
-                    .max()
-                    .unwrap_or(1);
-                app.set_wgpu_split(rs, DEPTH_BITS, 0, samples);
+                // Straight into the window's pass, one sample, as the app has drawn since 0.18.
+                app.set_wgpu(rs, DEPTH_BITS, 0, 1);
                 solidcraft_ui_egui::gpu::install_picture_renderer(rs);
             }
             // The app opens on an empty design (no sample part).
@@ -295,6 +317,8 @@ fn run() -> eframe::Result {
                 pointers: pointers::Pointers::default(),
                 #[cfg(target_os = "ios")]
                 ctx: cc.egui_ctx.clone(),
+                #[cfg(target_os = "ios")]
+                insets: egui::SafeAreaInsets::default(),
             });
             Ok(app)
         })),

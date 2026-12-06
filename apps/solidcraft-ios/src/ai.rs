@@ -1548,7 +1548,8 @@ fn undoable(call: &Value, reply: &str) -> bool {
         self.open
     }
 
-    /// `lift`: how far a docked keyboard reaches up from the bottom of the screen (0: none).
+    /// `lift`: how far a docked keyboard reaches up from the bottom of the screen (0: none). The
+    /// screen egui knows already ends above it, so the window only moves closer to its bottom.
     pub fn show(&mut self, ctx: &egui::Context, lift: f32) {
         let _ = CTX.set(ctx.clone());
         self.script_step();
@@ -1579,7 +1580,7 @@ fn undoable(call: &Value, reply: &str) -> bool {
             return;
         }
         let mut open = self.open;
-        egui::Window::new("AI (on-device)").open(&mut open).default_width(420.0).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, if lift > 0.0 { -(lift + 12.0) } else { -150.0 }]).show(ctx, |ui| {
+        egui::Window::new("AI (on-device)").open(&mut open).default_width(420.0).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, if lift > 0.0 { -12.0 } else { -150.0 }]).show(ctx, |ui| {
             let status = match self.bridge() {
                 Ok(_) => self.availability.clone(),
                 Err(e) => format!("not available: {e}"),
