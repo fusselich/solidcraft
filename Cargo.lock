@@ -6816,7 +6816,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ios"
-version = "0.56.0"
+version = "0.57.0"
 dependencies = [
  "block2 0.6.2",
  "eframe",
