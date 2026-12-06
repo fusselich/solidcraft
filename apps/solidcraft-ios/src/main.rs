@@ -42,8 +42,8 @@ struct App {
     ctx: egui::Context,
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    fn logic_inner(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.frames < 4 {
             self.frames += 1;
             let (insets, screen, content) = ctx.input(|i| (i.safe_area_insets(), i.viewport_rect(), i.content_rect()));
@@ -72,7 +72,7 @@ impl eframe::App for App {
         self.ai.tick(&mut self.solve);
         self.solve.logic(ctx);
     }
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook_inner(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         // The software keyboard's Return, as an Enter key press and release.
         #[cfg(target_os = "ios")]
         for _ in 0..keyboard::take_returns() {
@@ -115,11 +115,11 @@ impl eframe::App for App {
     }
     /// Every touch goes to the raw pointer stream first, with its source (Pencil or finger).
     #[cfg(target_os = "ios")]
-    fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+    fn note_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
         self.pointers.note(event, self.ctx.pixels_per_point());
         None
     }
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui_inner(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Inside the status bar, the home indicator and any rounded corners.
         #[allow(unused_mut)]
         let mut safe = ui.ctx().content_rect();
@@ -162,8 +162,34 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+/// The stack the app's work runs on. iOS gives the main thread a fixed 1 MiB, and SolveApp alone
+/// is about 260 KiB: building it (and some frames) overflowed that, so the app died at start-up.
+/// The desktop's main thread has 8 MiB; this gives more, on a stack of its own for each call.
+const STACK: usize = 64 * 1024 * 1024;
+
+/// Run `f` on a stack of [`STACK`] bytes (on the calling thread).
+fn big<R>(f: impl FnOnce() -> R) -> R {
+    stacker::grow(STACK, f)
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        big(|| self.logic_inner(ctx, frame));
+    }
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        big(|| self.raw_input_hook_inner(ctx, raw));
+    }
+    #[cfg(target_os = "ios")]
+    fn repaint_on_window_event(&mut self, event: &winit::event::WindowEvent) -> Option<bool> {
+        self.note_window_event(event)
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        big(|| self.ui_inner(ui, frame));
+    }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(solidcraft_ui_egui::prefs::STORAGE_KEY, self.solve.prefs());
+        big(|| storage.set_string(solidcraft_ui_egui::prefs::STORAGE_KEY, self.solve.prefs()));
     }
 }
 
@@ -223,7 +249,9 @@ fn run() -> eframe::Result {
         let _ = std::fs::create_dir_all(dir);
     }
     let options = eframe::NativeOptions {
-        depth_buffer: DEPTH_BITS,
+        // The window's (egui's) pass has no depth: the scene draws offscreen with its own
+        // (`set_wgpu_split`), as on the desktop.
+        depth_buffer: 0,
         wgpu_options,
         persistence_path: library.map(|d| d.join("app.ron")),
         ..Default::default()
@@ -231,7 +259,7 @@ fn run() -> eframe::Result {
     eframe::run_native(
         "SolidCraft",
         options,
-        Box::new(|cc| {
+        Box::new(|cc| big(|| {
             note("creating app");
             solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
             let files = files::Files::default();
@@ -254,7 +282,7 @@ fn run() -> eframe::Result {
             }
             // The app opens on an empty design (no sample part).
             note("app created");
-            Ok(Box::new(App {
+            let app: Box<dyn eframe::App> = Box::new(App {
                 solve: app,
                 files,
                 #[cfg(target_os = "ios")]
@@ -267,7 +295,8 @@ fn run() -> eframe::Result {
                 pointers: pointers::Pointers::default(),
                 #[cfg(target_os = "ios")]
                 ctx: cc.egui_ctx.clone(),
-            }))
-        }),
+            });
+            Ok(app)
+        })),
     )
 }
